@@ -13,5 +13,19 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_CLAIMS_SUB
+        value: "mailto:alerts@campora.local"
+      - key: ALERT_ESCALATION_MINUTES
+        value: "30"
+      - key: NOTIFICATION_MAX_ATTEMPTS
+        value: "5"
+      - key: NOTIFICATION_RETRY_BASE_SECONDS
+        value: "60"
+      - key: CRON_SECRET
+        sync: false
       - key: PYTHON_VERSION
         value: "3.11.9"

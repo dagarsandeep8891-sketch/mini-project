@@ -108,7 +108,43 @@ class Alert(Base):
     week = Column(Integer, nullable=False)
     message = Column(String(300), nullable=False)
     is_read = Column(Boolean, default=False)
+    acknowledged_at = Column(DateTime(timezone=True), nullable=True)
+    acknowledged_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    escalated_at = Column(DateTime(timezone=True), nullable=True)
+    escalation_status = Column(String(20), nullable=False, default="pending", server_default="pending")
     created_at = Column(DateTime, default=now)
+
+
+class PushSubscription(Base):
+    __tablename__ = "push_subscriptions"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    endpoint = Column(Text, unique=True, nullable=False)
+    p256dh = Column(String(255), nullable=False)
+    auth = Column(String(255), nullable=False)
+    user_agent = Column(String(255), nullable=False, default="")
+    is_active = Column(Boolean, nullable=False, default=True, server_default=text("true"))
+    failure_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_error = Column(String(255), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    updated_at = Column(DateTime(timezone=True), nullable=True, onupdate=now)
+
+
+class NotificationDelivery(Base):
+    __tablename__ = "notification_deliveries"
+    id = Column(Integer, primary_key=True)
+    alert_id = Column(Integer, ForeignKey("alerts.id", ondelete="CASCADE"), nullable=False, index=True)
+    channel = Column(String(20), nullable=False)  # web_push | email
+    recipient_user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    subscription_id = Column(Integer, ForeignKey("push_subscriptions.id", ondelete="SET NULL"), nullable=True, index=True)
+    delivery_key = Column(String(120), unique=True, nullable=False)
+    delivery_status = Column(String(20), nullable=False, default="pending", server_default="pending", index=True)  # pending | processing | sent | failed
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    next_retry_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    last_error = Column(String(255), nullable=True)
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=now)
+    updated_at = Column(DateTime(timezone=True), nullable=True, onupdate=now)
 
 
 class AuditLog(Base):

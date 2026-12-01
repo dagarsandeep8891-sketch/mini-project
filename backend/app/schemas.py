@@ -152,4 +152,19 @@ class IdVerifyIn(BaseModel):
     student_id: str | None = None
 
 
+class PushSubscriptionKeysIn(BaseModel):
+    p256dh: str = Field(..., min_length=10, max_length=255)
+    auth: str = Field(..., min_length=6, max_length=255)
+
+
+class PushSubscriptionIn(BaseModel):
+    endpoint: str = Field(..., min_length=10, max_length=2000)
+    keys: PushSubscriptionKeysIn
+    user_agent: str = Field(default="", max_length=255)
+
+
+class PushUnsubscribeIn(BaseModel):
+    endpoint: str | None = Field(default=None, max_length=2000)
+
+
 

@@ -30,10 +30,14 @@ import {
   UserCheck,
   BookMarked,
   ClipboardCheck,
-  MessageSquare
+  MessageSquare,
+  BellRing,
+  Settings,
+  X
 } from "lucide-react";
 import { api, session } from "../api";
-import { useLoad } from "./ui";
+import { useLoad, useToast } from "./ui";
+import { isPushSupported, enablePushNotifications, disablePushNotifications } from "../pushClient";
 import AiAssistant from "./AiAssistant";
 import CamporaLogo from "./CamporaLogo";
 
@@ -57,8 +61,12 @@ const ROUTE_TITLES = {
 export default function Layout({ user }) {
   const nav = useNavigate();
   const loc = useLocation();
+  const toast = useToast();
   const [openAlerts, setOpenAlerts] = useState(false);
   const [aiOpen, setAiOpen] = useState(false);
+  const [pushModalOpen, setPushModalOpen] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMsg, setPushMsg] = useState("");
 
   useEffect(() => {
     const title = ROUTE_TITLES[loc.pathname] || (loc.pathname.startsWith("/students/") ? "Student Profile" : "Campus Portal");
@@ -92,7 +100,40 @@ export default function Layout({ user }) {
 
   const staff = ["admin", "teacher", "hod"].includes(user.role);
   const alerts = useLoad(() => (staff ? api.alerts() : Promise.resolve([])), [staff]);
+  const pushStatus = useLoad(() => (staff ? api.pushStatus() : Promise.resolve(null)), [staff]);
   const unread = (alerts.data || []).filter((a) => !a.is_read).length;
+
+  const handleEnablePush = async () => {
+    setPushBusy(true);
+    setPushMsg("");
+    try {
+      const res = await enablePushNotifications({ api });
+      if (res.ok) {
+        toast("External push notifications enabled");
+        pushStatus.reload();
+      } else {
+        setPushMsg(res.message || "Could not enable push notifications.");
+      }
+    } catch (e) {
+      setPushMsg(e.message || "Failed to enable push notifications.");
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    setPushBusy(true);
+    setPushMsg("");
+    try {
+      await disablePushNotifications({ api });
+      toast("External push notifications disabled");
+      pushStatus.reload();
+    } catch (e) {
+      setPushMsg(e.message || "Failed to disable push notifications.");
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const logout = () => {
     session.clear();
@@ -389,6 +430,18 @@ export default function Layout({ user }) {
               {theme === "light" ? <Moon size={18} /> : <Sun size={18} />}
             </button>
 
+            {/* Notification Settings for Staff */}
+            {staff && (
+              <button
+                className="icon-btn"
+                onClick={() => { setPushMsg(""); setPushModalOpen(true); }}
+                title="Notification Settings"
+                aria-label="Notification Settings"
+              >
+                <Settings size={18} />
+              </button>
+            )}
+
             {/* Notifications Popover for Staff */}
             {staff && (
               <div className="bell-wrap">
@@ -404,7 +457,12 @@ export default function Layout({ user }) {
                   <div className="popover" role="dialog" aria-label="Early alerts">
                     <div className="pop-head">
                       <b>Early Risk Alerts</b>
-                      {unread > 0 && <button className="link" onClick={markRead}>Mark all read</button>}
+                      <div style={{ display: "flex", gap: 10 }}>
+                        <button className="link" onClick={() => { setOpenAlerts(false); setPushMsg(""); setPushModalOpen(true); }}>
+                          Settings
+                        </button>
+                        {unread > 0 && <button className="link" onClick={markRead}>Mark all read</button>}
+                      </div>
                     </div>
                     <div className="pop-list">
                       {(alerts.data || []).length === 0 && (
@@ -457,6 +515,49 @@ export default function Layout({ user }) {
 
       {/* Global AI Assistant Drawer */}
       <AiAssistant open={aiOpen} onClose={() => setAiOpen(false)} user={user} />
+
+      {/* External Push Notification Settings Modal */}
+      {staff && pushModalOpen && (
+        <div className="modal-overlay" onClick={() => setPushModalOpen(false)}>
+          <div className="modal-window" style={{ maxWidth: 460 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+              <h3 style={{ display: "flex", alignItems: "center", gap: 8, margin: 0 }}>
+                <BellRing size={18} /> Notification Settings
+              </h3>
+              <button className="icon-btn" onClick={() => setPushModalOpen(false)} aria-label="Close">
+                <X size={18} />
+              </button>
+            </div>
+            <p className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+              Receive urgent browser push notifications when a student moves to High risk, even when the CAMPORA tab is closed (where supported by your browser and OS).
+            </p>
+            <div style={{ background: "var(--surface-alt)", padding: 12, borderRadius: 8, fontSize: 13, marginBottom: 14 }}>
+              <div><b>Browser support:</b> {isPushSupported() ? "Supported" : "Not supported in this browser"}</div>
+              <div><b>Permission:</b> {typeof Notification !== "undefined" ? Notification.permission : "unavailable"}</div>
+              <div><b>Server VAPID status:</b> {pushStatus.data?.configured ? "Configured" : "Not configured"}</div>
+              <div><b>Subscription status:</b> {pushStatus.data?.subscribed ? `Enabled (${pushStatus.data.subscription_count} active)` : "Disabled"}</div>
+            </div>
+            {pushMsg && <div className="form-error" role="alert" style={{ marginBottom: 12 }}>{pushMsg}</div>}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="btn" onClick={() => setPushModalOpen(false)}>Close</button>
+              {pushStatus.data?.subscribed ? (
+                <button type="button" className="btn" disabled={pushBusy} onClick={handleDisablePush}>
+                  {pushBusy ? "Disabling…" : "Disable Notifications"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn primary"
+                  disabled={pushBusy || !isPushSupported()}
+                  onClick={handleEnablePush}
+                >
+                  {pushBusy ? "Enabling…" : "Enable Notifications"}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

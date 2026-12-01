@@ -1,14 +1,15 @@
-import io, os, time, datetime as dt
+import hmac, io, os, threading, time, datetime as dt
 from collections import Counter
+from contextlib import asynccontextmanager
 import pandas as pd
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
+from fastapi import FastAPI, Depends, Header, HTTPException, UploadFile, File, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.orm import Session
-from . import models, schemas, services, predictor
-from .database import Base, engine, get_db, get_db_backend
+from . import models, schemas, services, predictor, push
+from .database import Base, SessionLocal, engine, get_db, get_db_backend
 from .security import (
     verify_password,
     hash_password,
@@ -22,7 +23,45 @@ from .security import (
 from . import university
 
 Base.metadata.create_all(engine)
-app = FastAPI(title="CAMPORA – Intelligent Campus Management System", version="2.0")
+
+
+def _escalation_worker(stop_event: threading.Event, poll_seconds: int):
+    while not stop_event.is_set():
+        db = SessionLocal()
+        try:
+            push.escalate_overdue_alerts(db, send_email_fn=services.send_email)
+        except Exception:
+            pass
+        finally:
+            db.close()
+        stop_event.wait(poll_seconds)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    stop_event = threading.Event()
+    worker = None
+    if not os.getenv("PYTEST_CURRENT_TEST") and os.getenv("DISABLE_ESCALATION_SCHEDULER") != "1":
+        try:
+            poll_sec = max(10, int(os.getenv("ESCALATION_POLL_SECONDS", "60")))
+        except ValueError:
+            poll_sec = 60
+        worker = threading.Thread(
+            target=_escalation_worker,
+            args=(stop_event, poll_sec),
+            daemon=True,
+            name="campora-alert-escalation",
+        )
+        worker.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        if worker is not None:
+            worker.join(timeout=2)
+
+
+app = FastAPI(title="CAMPORA – Intelligent Campus Management System", version="2.0", lifespan=lifespan)
 _cors_raw = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
 _cors_origins = [o.strip().rstrip("/") for o in _cors_raw.split(",") if o.strip()]
 app.add_middleware(
@@ -571,9 +610,56 @@ def alerts(unread_only: bool = False, db: Session = Depends(get_db), u=Depends(s
         q = q.filter(models.Alert.student_id.in_(dept_sids)) if dept_sids else q.filter(False)
     if unread_only:
         q = q.filter(models.Alert.is_read == False)
-    return [dict(id=a.id, student_id=a.student_id, week=a.week, message=a.message, is_read=a.is_read,
-                 created=a.created_at.strftime("%d %b %Y"))
-            for a in q.order_by(models.Alert.is_read, models.Alert.week.desc(), models.Alert.id.desc()).limit(100).all()]
+    rows = q.order_by(models.Alert.is_read, models.Alert.week.desc(), models.Alert.id.desc()).limit(100).all()
+    ack_ids = {a.acknowledged_by_user_id for a in rows if a.acknowledged_by_user_id is not None}
+    ack_users = {
+        usr.id: usr.full_name
+        for usr in db.query(models.User).filter(models.User.id.in_(ack_ids)).all()
+    } if ack_ids else {}
+    alert_ids = [a.id for a in rows]
+    deliveries_by_alert: dict[int, list[str]] = {}
+    if alert_ids:
+        for aid, st_val in (
+            db.query(models.NotificationDelivery.alert_id, models.NotificationDelivery.delivery_status)
+            .filter(models.NotificationDelivery.alert_id.in_(alert_ids))
+            .all()
+        ):
+            deliveries_by_alert.setdefault(aid, []).append(st_val)
+
+    def _delivery_summary(aid: int) -> dict:
+        statuses = deliveries_by_alert.get(aid, [])
+        if not statuses:
+            return dict(total=0, sent=0, pending=0, failed=0, status="none")
+        sent_c = sum(1 for s in statuses if s == "sent")
+        pend_c = sum(1 for s in statuses if s in ("pending", "processing"))
+        fail_c = sum(1 for s in statuses if s == "failed")
+        if sent_c == len(statuses):
+            overall = "sent"
+        elif sent_c > 0 and (fail_c > 0 or pend_c > 0):
+            overall = "partial"
+        elif fail_c == len(statuses):
+            overall = "failed"
+        else:
+            overall = "pending"
+        return dict(total=len(statuses), sent=sent_c, pending=pend_c, failed=fail_c, status=overall)
+
+    return [
+        dict(
+            id=a.id,
+            student_id=a.student_id,
+            week=a.week,
+            message=a.message,
+            is_read=a.is_read,
+            acknowledged_at=a.acknowledged_at.isoformat() if a.acknowledged_at else None,
+            acknowledged_by_user_id=a.acknowledged_by_user_id,
+            acknowledged_by_name=ack_users.get(a.acknowledged_by_user_id) if a.acknowledged_by_user_id else None,
+            escalated_at=a.escalated_at.isoformat() if a.escalated_at else None,
+            escalation_status=a.escalation_status or "pending",
+            delivery_summary=_delivery_summary(a.id),
+            created=a.created_at.strftime("%d %b %Y"),
+        )
+        for a in rows
+    ]
 
 
 @app.patch("/api/alerts/{alert_id}/read")
@@ -589,6 +675,34 @@ def read_alert(alert_id: int, db: Session = Depends(get_db), u=Depends(staff)):
     return dict(ok=True, id=a.id, is_read=a.is_read)
 
 
+@app.post("/api/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(alert_id: int, db: Session = Depends(get_db), u: models.User = Depends(staff)):
+    a = db.get(models.Alert, alert_id)
+    if not a:
+        raise HTTPException(404, "Alert not found")
+    if u.role == "hod":
+        st = db.get(models.Student, a.student_id)
+        assert_department_access(u, st.branch if st else None)
+    if a.acknowledged_at is None:
+        a.acknowledged_at = models.now()
+        a.acknowledged_by_user_id = u.id
+        a.is_read = True
+        if a.escalation_status == "pending":
+            a.escalation_status = "acknowledged"
+        db.commit()
+        services.audit(db, u.username, "alert_acknowledged", f"alert={a.id} student={a.student_id}")
+    ack_user = db.get(models.User, a.acknowledged_by_user_id) if a.acknowledged_by_user_id else None
+    return dict(
+        ok=True,
+        id=a.id,
+        is_read=a.is_read,
+        acknowledged_at=a.acknowledged_at.isoformat() if a.acknowledged_at else None,
+        acknowledged_by_user_id=a.acknowledged_by_user_id,
+        acknowledged_by_name=ack_user.full_name if ack_user else None,
+        escalation_status=a.escalation_status,
+    )
+
+
 @app.post("/api/alerts/read-all")
 def read_all(db: Session = Depends(get_db), u=Depends(staff)):
     q = db.query(models.Alert)
@@ -601,6 +715,93 @@ def read_all(db: Session = Depends(get_db), u=Depends(staff)):
         q.update({models.Alert.is_read: True})
     db.commit()
     return dict(ok=True)
+
+
+# ---------- web push notifications ----------
+@app.get("/api/push/vapid-public-key")
+def push_vapid_public_key(u=Depends(staff)):
+    return dict(configured=push.is_configured(), public_key=push.get_public_key())
+
+
+@app.get("/api/push/status")
+def push_status(db: Session = Depends(get_db), u: models.User = Depends(staff)):
+    active_count = (
+        db.query(models.PushSubscription)
+        .filter_by(user_id=u.id, is_active=True)
+        .count()
+    )
+    return dict(
+        configured=push.is_configured(),
+        subscribed=active_count > 0,
+        subscription_count=active_count,
+    )
+
+
+@app.post("/api/push/subscribe", status_code=201)
+def push_subscribe(body: schemas.PushSubscriptionIn, db: Session = Depends(get_db), u: models.User = Depends(staff)):
+    try:
+        endpoint = push.validate_endpoint(body.endpoint)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    sub = db.query(models.PushSubscription).filter_by(endpoint=endpoint).first()
+    if sub:
+        sub.user_id = u.id
+        sub.p256dh = body.keys.p256dh
+        sub.auth = body.keys.auth
+        sub.user_agent = (body.user_agent or "")[:255]
+        sub.is_active = True
+        sub.failure_count = 0
+        sub.last_error = None
+        sub.updated_at = models.now()
+    else:
+        sub = models.PushSubscription(
+            user_id=u.id,
+            endpoint=endpoint,
+            p256dh=body.keys.p256dh,
+            auth=body.keys.auth,
+            user_agent=(body.user_agent or "")[:255],
+            is_active=True,
+        )
+        db.add(sub)
+    db.commit()
+    services.audit(db, u.username, "push_subscribed", f"role={u.role}")
+    return dict(ok=True, id=sub.id, subscribed=True)
+
+
+@app.delete("/api/push/subscribe")
+def push_unsubscribe(
+    body: schemas.PushUnsubscribeIn | None = None,
+    db: Session = Depends(get_db),
+    u: models.User = Depends(staff),
+):
+    q = db.query(models.PushSubscription).filter_by(user_id=u.id, is_active=True)
+    if body and body.endpoint:
+        q = q.filter_by(endpoint=body.endpoint.strip())
+    rows = q.all()
+    for sub in rows:
+        sub.is_active = False
+        sub.updated_at = models.now()
+    db.commit()
+    services.audit(db, u.username, "push_unsubscribed", f"count={len(rows)}")
+    return dict(ok=True, deactivated=len(rows), subscribed=False)
+
+
+@app.post("/api/internal/escalate")
+def internal_escalate(
+    x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
+    authorization: str | None = Header(default=None, alias="Authorization"),
+    db: Session = Depends(get_db),
+):
+    expected = (os.getenv("CRON_SECRET") or "").strip()
+    if not expected:
+        raise HTTPException(503, "Internal escalation endpoint is not configured")
+    provided = (x_cron_secret or "").strip()
+    if not provided and authorization and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(401, "Invalid cron secret")
+    return push.escalate_overdue_alerts(db, send_email_fn=services.send_email)
 
 
 # ---------- model & admin ----------

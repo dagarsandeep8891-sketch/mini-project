@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { Routes, Route, Navigate, useLocation } from "react-router-dom";
 import { session } from "./api";
 import Layout from "./components/Layout";
 import { ToastProvider, Loading } from "./components/ui";
@@ -22,7 +22,11 @@ const IdScanner = lazy(() => import("./pages/IdScanner"));
 
 function Guard({ roles, children }) {
   const s = session.get();
-  if (!s) return <Navigate to="/login" replace />;
+  const loc = useLocation();
+  if (!s) {
+    const next = encodeURIComponent(loc.pathname + loc.search);
+    return <Navigate to={`/login?next=${next}`} replace />;
+  }
   if (roles && !roles.includes(s.role)) return <Navigate to="/" replace />;
   return children;
 }
@@ -55,7 +59,11 @@ function Home() {
 
 function Shell() {
   const s = session.get();
-  if (!s) return <Navigate to="/login" replace />;
+  const loc = useLocation();
+  if (!s) {
+    const next = encodeURIComponent(loc.pathname + loc.search);
+    return <Navigate to={`/login?next=${next}`} replace />;
+  }
   return <Layout user={{ name: s.name, role: s.role }} />;
 }
 

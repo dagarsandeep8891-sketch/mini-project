@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react";
-import { useNavigate, Link } from "react-router-dom";
+import { useNavigate, useSearchParams, Link } from "react-router-dom";
 import { Eye, EyeOff, Sparkles, Shield, UserCheck, BookOpen } from "lucide-react";
 import { api, session } from "../api";
 import CamporaLogo from "../components/CamporaLogo";
@@ -12,6 +12,7 @@ const DEMO = [
 
 export default function Login() {
   const nav = useNavigate();
+  const [searchParams] = useSearchParams();
   const [u, setU] = useState("");
   const [p, setP] = useState("");
   const [showPass, setShowPass] = useState(false);
@@ -29,7 +30,9 @@ export default function Login() {
     try {
       const r = await api.login(u, p);
       session.set(r);
-      nav("/");
+      const rawNext = searchParams.get("next") || "/";
+      const safeNext = rawNext.startsWith("/") && !rawNext.startsWith("//") ? rawNext : "/";
+      nav(safeNext);
     } catch (ex) {
       setErr(ex.message);
     } finally {

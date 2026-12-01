@@ -1054,3 +1054,541 @@ def test_student_detail_intervention_metadata_and_assignees():
                 db.commit()
         finally:
             db.close()
+
+
+def test_push_subscription_and_high_risk_delivery(monkeypatch):
+    """Web Push: role isolation, endpoint validation, privacy-safe payload, HOD escalation, dedup, and 410 expiry."""
+    import datetime as dt
+    import uuid
+    from app.database import SessionLocal
+    from app import models as _m, push as _push
+
+    _, h_st = login("student1", "student123")
+    _, h_adm = login("admin", "admin123")
+
+    # Students cannot access push endpoints
+    assert c.get("/api/push/vapid-public-key", headers=h_st).status_code == 403
+    assert c.get("/api/push/status", headers=h_st).status_code == 403
+    assert c.post("/api/push/subscribe", headers=h_st, json={
+        "endpoint": "https://push.example.com/sub/blocked",
+        "keys": {"p256dh": "p256dh_key_12345", "auth": "auth_12345"},
+    }).status_code == 403
+
+    tag = uuid.uuid4().hex[:6].upper()
+    tc_user = f"push_tc_{tag}"
+    hod_cse = f"push_hod_cse_{tag}"
+    hod_ece = f"push_hod_ece_{tag}"
+    sid = f"PUSH_{tag}"
+
+    for uname, role, dept, fname in [
+        (tc_user, "teacher", "CSE", "CSE Push Teacher"),
+        (hod_cse, "hod", "CSE", "CSE Push HOD"),
+        (hod_ece, "hod", "ECE", "ECE Push HOD"),
+    ]:
+        assert c.post("/api/users", headers=h_adm, json={
+            "username": uname, "password": "Password123",
+            "full_name": fname, "role": role, "department": dept,
+        }).status_code == 201
+
+    _, h_tc = login(tc_user, "Password123")
+    _, h_hcse = login(hod_cse, "Password123")
+    _, h_hece = login(hod_ece, "Password123")
+
+    # Non-HTTPS external endpoint rejected
+    assert c.post("/api/push/subscribe", headers=h_tc, json={
+        "endpoint": "http://insecure.example.com/sub/1",
+        "keys": {"p256dh": "p256dh_key_12345", "auth": "auth_12345"},
+    }).status_code == 400
+
+    ep_tc = f"https://push.example.com/{tag}/tc"
+    ep_hcse = f"https://push.example.com/{tag}/hcse"
+    ep_hece = f"https://push.example.com/{tag}/hece"
+
+    for hdr, ep in [(h_tc, ep_tc), (h_hcse, ep_hcse), (h_hece, ep_hece)]:
+        r_sub = c.post("/api/push/subscribe", headers=hdr, json={
+            "endpoint": ep,
+            "keys": {"p256dh": "p256dh_key_12345", "auth": "auth_12345"},
+            "user_agent": "pytest-push",
+        })
+        assert r_sub.status_code == 201
+
+    assert c.get("/api/push/status", headers=h_tc).json()["subscribed"] is True
+
+    # Configure fake VAPID keys and mock _send_one
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", "fake_public_key_for_test")
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "fake_private_key_for_test")
+    monkeypatch.setattr(_push, "webpush", object())
+
+    delivered = []
+
+    def fake_send(sub, payload):
+        delivered.append((sub.endpoint, payload))
+        if sub.endpoint == ep_tc:
+            return True, 201, None
+        if sub.endpoint == ep_hcse and payload.get("url") == f"/students/{sid}":
+            return False, 410, "Gone"  # simulate expired/revoked subscription on target alert
+        return True, 201, None
+
+    monkeypatch.setattr(_push, "_send_one", fake_send)
+
+    try:
+        rows = [
+            "student_id,name,branch,semester,week,attendance_pct,internal_marks,assignment_completion,quiz_avg,lms_logins,late_submissions,prev_gpa,backlogs,study_hours",
+            f"{sid},Confidential Student Name,CSE,5,4,42,28,30,25,1,8,4.1,4,0.5",
+        ]
+        r_up = c.post("/api/upload", headers=h_tc, files={"file": ("push.csv", io.BytesIO("\n".join(rows).encode()), "text/csv")})
+        assert r_up.status_code == 200
+        assert r_up.json()["predictions"]["alerts"] >= 1
+
+        sent_eps = [ep for ep, _ in delivered]
+        assert ep_tc in sent_eps
+        assert ep_hcse not in sent_eps  # HOD is NOT notified immediately before escalation window
+        assert ep_hece not in sent_eps
+
+        # Privacy check: no student name or raw marks in push preview
+        for _, pl in delivered:
+            assert "Confidential Student Name" not in pl["title"]
+            assert "Confidential Student Name" not in pl["body"]
+            assert pl["url"] == f"/students/{sid}"
+
+        # Re-running /api/predict for the same week must NOT send duplicate push notifications
+        before_count = len(delivered)
+        assert c.post("/api/predict", headers=h_tc).status_code == 200
+        assert len(delivered) == before_count
+
+        # Time-based HOD escalation: not before ALERT_ESCALATION_MINUTES, once after
+        monkeypatch.setenv("ALERT_ESCALATION_MINUTES", "30")
+        db = SessionLocal()
+        try:
+            alert_obj = db.query(_m.Alert).filter_by(student_id=sid).first()
+            assert alert_obj is not None
+            base_time = _push._as_utc(alert_obj.created_at)
+
+            # 10 minutes later -> no escalation
+            res_early = _push.escalate_overdue_alerts(db, now_dt=base_time + dt.timedelta(minutes=10))
+            assert res_early["escalated"] == 0
+
+            # 31 minutes later -> escalates CSE student's alert to CSE HOD (ep_hcse), NOT ECE HOD (ep_hece)
+            res_due = _push.escalate_overdue_alerts(db, now_dt=base_time + dt.timedelta(minutes=31))
+            assert res_due["escalated"] >= 1
+            db.refresh(alert_obj)
+            assert alert_obj.escalation_status == "escalated"
+            assert alert_obj.escalated_at is not None
+            assert any(ep == ep_hcse and pl["url"] == f"/students/{sid}" for ep, pl in delivered)
+            assert not any(ep == ep_hece and pl["url"] == f"/students/{sid}" for ep, pl in delivered)
+
+            # 410 Gone subscription must be deactivated automatically
+            assert c.get("/api/push/status", headers=h_hcse).json()["subscribed"] is False
+
+            # Scheduler restart / repeat run must NOT send duplicate HOD escalation
+            after_count = len(delivered)
+            res_repeat = _push.escalate_overdue_alerts(db, now_dt=base_time + dt.timedelta(minutes=60))
+            assert res_repeat["escalated"] == 0
+            assert len(delivered) == after_count
+        finally:
+            db.close()
+
+        # Unsubscribe teacher cleanly
+        r_unsub = c.delete("/api/push/subscribe", headers=h_tc)
+        assert r_unsub.status_code == 200
+        assert c.get("/api/push/status", headers=h_tc).json()["subscribed"] is False
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(_m.NotificationDelivery).filter(_m.NotificationDelivery.alert_id.in_(
+                db.query(_m.Alert.id).filter_by(student_id=sid)
+            )).delete(synchronize_session=False)
+            db.query(_m.Alert).filter_by(student_id=sid).delete(synchronize_session=False)
+            db.query(_m.Prediction).filter_by(student_id=sid).delete(synchronize_session=False)
+            db.query(_m.Snapshot).filter_by(student_id=sid).delete(synchronize_session=False)
+            db.query(_m.Student).filter_by(student_id=sid).delete(synchronize_session=False)
+            uids = [u.id for u in db.query(_m.User).filter(_m.User.username.in_([tc_user, hod_cse, hod_ece])).all()]
+            if uids:
+                db.query(_m.PushSubscription).filter(_m.PushSubscription.user_id.in_(uids)).delete(synchronize_session=False)
+                db.query(_m.User).filter(_m.User.id.in_(uids)).delete(synchronize_session=False)
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_alert_acknowledgement_and_escalation_rules(monkeypatch):
+    """Alert acknowledgement is distinct from read, prevents HOD escalation, and uses HIGH_MIN=0.65."""
+    import datetime as dt
+    import uuid
+    from app.database import SessionLocal
+    from app import models as _m, predictor as _pred, push as _push
+
+    assert _push.HIGH_RISK_THRESHOLD == _pred.HIGH_MIN == 0.65
+
+    _, h_st = login("student1", "student123")
+    _, h_tc = login("teacher", "teacher123")
+    _, h_adm = login("admin", "admin123")
+
+    tag = uuid.uuid4().hex[:6].upper()
+    hod_ece = f"ack_hod_ece_{tag}"
+    sid_ack = f"ACK_{tag}"
+    sid_esc = f"ESC_{tag}"
+
+    assert c.post("/api/users", headers=h_adm, json={
+        "username": hod_ece, "password": "Password123",
+        "full_name": "ECE Ack HOD", "role": "hod", "department": "ECE",
+    }).status_code == 201
+    _, h_hece = login(hod_ece, "Password123")
+
+    db = SessionLocal()
+    try:
+        teacher_user = db.query(_m.User).filter_by(username="teacher").first()
+        teacher_id, teacher_name = teacher_user.id, teacher_user.full_name
+        db.add(_m.Student(student_id=sid_ack, name="Ack Student", branch="CSE", semester=5))
+        db.add(_m.Student(student_id=sid_esc, name="Esc Student", branch="CSE", semester=5))
+        db.flush()
+        old_time = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)
+        a_ack = _m.Alert(student_id=sid_ack, week=4, message="Ack test alert", is_read=False, created_at=old_time)
+        a_esc = _m.Alert(student_id=sid_esc, week=4, message="Esc test alert", is_read=False, created_at=old_time)
+        db.add_all([a_ack, a_esc])
+        db.commit()
+        a_ack_id, a_esc_id = a_ack.id, a_esc.id
+    finally:
+        db.close()
+
+    try:
+        # Student and cross-department HOD cannot acknowledge CSE alert
+        assert c.post(f"/api/alerts/{a_ack_id}/acknowledge", headers=h_st).status_code == 403
+        assert c.post(f"/api/alerts/{a_ack_id}/acknowledge", headers=h_hece).status_code == 403
+
+        # Reading an alert does NOT acknowledge it
+        assert c.patch(f"/api/alerts/{a_ack_id}/read", headers=h_tc).status_code == 200
+        row_after_read = [x for x in c.get("/api/alerts", headers=h_tc).json() if x["id"] == a_ack_id][0]
+        assert row_after_read["is_read"] is True
+        assert row_after_read["acknowledged_at"] is None
+        assert row_after_read["escalation_status"] == "pending"
+
+        # Teacher acknowledges a_ack -> records timestamp & identity
+        r_ack = c.post(f"/api/alerts/{a_ack_id}/acknowledge", headers=h_tc)
+        assert r_ack.status_code == 200
+        body = r_ack.json()
+        assert body["acknowledged_at"] is not None
+        assert body["acknowledged_by_user_id"] == teacher_id
+        assert body["acknowledged_by_name"] == teacher_name
+        assert body["escalation_status"] == "acknowledged"
+
+        # Simulate push & email failure during escalation of a_esc -> no crash, marks escalated once
+        monkeypatch.setenv("ALERT_ESCALATION_MINUTES", "30")
+        monkeypatch.setenv("VAPID_PUBLIC_KEY", "pub")
+        monkeypatch.setenv("VAPID_PRIVATE_KEY", "priv")
+        monkeypatch.setattr(_push, "webpush", object())
+        monkeypatch.setattr(_push, "_send_one", lambda sub, pl: (False, 500, "Server error"))
+
+        def failing_email(_msg):
+            raise RuntimeError("SMTP down")
+
+        db = SessionLocal()
+        try:
+            res = _push.escalate_overdue_alerts(db, send_email_fn=failing_email)
+            # a_ack must NOT be escalated; a_esc MUST be escalated despite SMTP/push failure
+            assert res["escalated"] >= 1
+            a1 = db.get(_m.Alert, a_ack_id)
+            a2 = db.get(_m.Alert, a_esc_id)
+            assert a1.escalated_at is None and a1.escalation_status == "acknowledged"
+            assert a2.escalated_at is not None and a2.escalation_status == "escalated"
+
+            # Re-running must not re-escalate a_esc
+            res2 = _push.escalate_overdue_alerts(db, send_email_fn=failing_email)
+            assert res2["escalated"] == 0
+        finally:
+            db.close()
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(_m.Alert).filter(_m.Alert.student_id.in_([sid_ack, sid_esc])).delete(synchronize_session=False)
+            db.query(_m.Student).filter(_m.Student.student_id.in_([sid_ack, sid_esc])).delete(synchronize_session=False)
+            u = db.query(_m.User).filter_by(username=hod_ece).first()
+            if u:
+                db.delete(u)
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_outbox_retry_concurrency_and_internal_cron(monkeypatch):
+    """Outbox: partial push/email, exponential backoff, max attempts, restart recovery, concurrency, and /api/internal/escalate."""
+    import concurrent.futures
+    import datetime as dt
+    import uuid
+    from app.database import SessionLocal
+    from app import models as _m, push as _push
+
+    tag = uuid.uuid4().hex[:6].upper()
+    hod_cse = f"outbox_hod_{tag}"
+    sid = f"OBX_{tag}"
+    _, h_adm = login("admin", "admin123")
+    _, h_tc = login("teacher", "teacher123")
+
+    assert c.post("/api/users", headers=h_adm, json={
+        "username": hod_cse, "password": "Password123",
+        "full_name": "CSE Outbox HOD", "role": "hod", "department": "CSE",
+    }).status_code == 201
+    _, h_hod = login(hod_cse, "Password123")
+
+    ep_hod = f"https://push.example.com/{tag}/hod"
+    assert c.post("/api/push/subscribe", headers=h_hod, json={
+        "endpoint": ep_hod,
+        "keys": {"p256dh": "p256dh_key_12345", "auth": "auth_12345"},
+    }).status_code == 201
+
+    monkeypatch.setenv("VAPID_PUBLIC_KEY", "pub")
+    monkeypatch.setenv("VAPID_PRIVATE_KEY", "priv")
+    monkeypatch.setenv("ALERT_ESCALATION_MINUTES", "30")
+    monkeypatch.setenv("NOTIFICATION_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("NOTIFICATION_RETRY_BASE_SECONDS", "60")
+    monkeypatch.setattr(_push, "webpush", object())
+
+    db = SessionLocal()
+    try:
+        db.add(_m.Student(student_id=sid, name="Outbox Student", branch="CSE", semester=5))
+        db.flush()
+        old_time = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)
+        al = _m.Alert(student_id=sid, week=4, message="Outbox escalation test", is_read=False, created_at=old_time)
+        db.add(al)
+        db.commit()
+        aid = al.id
+    finally:
+        db.close()
+
+    try:
+        # 1. Partial delivery: push succeeds, email fails
+        push_calls = []
+        email_calls = []
+        email_should_fail = [True]
+
+        def send_push_ok(sub, pl):
+            push_calls.append((sub.endpoint, pl))
+            return True, 201, None
+
+        def send_email_flaky(msg):
+            email_calls.append(msg)
+            if email_should_fail[0]:
+                raise RuntimeError("SMTP temporary timeout")
+
+        monkeypatch.setattr(_push, "_send_one", send_push_ok)
+
+        t0 = dt.datetime.now(dt.timezone.utc)
+        db = SessionLocal()
+        try:
+            res = _push.escalate_overdue_alerts(db, now_dt=t0, send_email_fn=send_email_flaky)
+            assert res["escalated"] >= 1
+            rows = db.query(_m.NotificationDelivery).filter_by(alert_id=aid).all()
+            by_ch = {r.channel: r for r in rows}
+            assert by_ch["web_push"].delivery_status == "sent"
+            assert by_ch["email"].delivery_status == "failed"
+            assert by_ch["email"].attempts == 1
+            assert by_ch["email"].next_retry_at is not None
+
+            # Delivery summary in GET /api/alerts shows partial (1/2)
+            al_row = [x for x in c.get("/api/alerts", headers=h_tc).json() if x["id"] == aid][0]
+            assert al_row["delivery_summary"]["status"] == "partial"
+            assert al_row["delivery_summary"]["sent"] == 1
+            assert al_row["delivery_summary"]["total"] == 2
+
+            # 2. Retry before next_retry_at -> skipped; retry after -> email succeeds, push NOT resent!
+            push_before = len(push_calls)
+            r_too_early = _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(seconds=30), send_email_fn=send_email_flaky)
+            assert r_too_early["sent"] == 0 and r_too_early["failed"] == 0
+
+            email_should_fail[0] = False
+            r_retry = _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(seconds=61), send_email_fn=send_email_flaky)
+            assert r_retry["sent"] == 1
+            assert len(push_calls) == push_before  # web_push was NEVER resent!
+
+            al_row2 = [x for x in c.get("/api/alerts", headers=h_tc).json() if x["id"] == aid][0]
+            assert al_row2["delivery_summary"]["status"] == "sent"
+        finally:
+            db.close()
+
+        # 3. Max attempts + stale processing restart recovery
+        db = SessionLocal()
+        try:
+            stale_del = _m.NotificationDelivery(
+                alert_id=aid,
+                channel="email",
+                recipient_user_id=None,
+                subscription_id=None,
+                delivery_key=f"{aid}:email:999:0",
+                delivery_status="processing",
+                attempts=0,
+                updated_at=t0 - dt.timedelta(minutes=10),
+            )
+            db.add(stale_del)
+            db.commit()
+            stale_id = stale_del.id
+
+            def always_fail(_msg):
+                raise RuntimeError("Permanent SMTP error")
+
+            # Attempt 1, 2, 3 (max_attempts=3)
+            _push.process_delivery_outbox(db, now_dt=t0, send_email_fn=always_fail)
+            _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(seconds=65), send_email_fn=always_fail)
+            _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(seconds=200), send_email_fn=always_fail)
+
+            sd = db.get(_m.NotificationDelivery, stale_id)
+            assert sd.delivery_status == "failed"
+            assert sd.attempts == 3
+            assert sd.next_retry_at is None
+
+            # Further runs must not retry exhausted delivery
+            r_exhaust = _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(hours=1), send_email_fn=always_fail)
+            assert r_exhaust["failed"] == 0
+        finally:
+            db.close()
+
+        # 4. Concurrent escalation workers & concurrent outbox workers
+        db = SessionLocal()
+        try:
+            al2 = _m.Alert(student_id=sid, week=5, message="Concurrency test alert", is_read=False, created_at=old_time)
+            db.add(al2)
+            db.commit()
+            aid2 = al2.id
+        finally:
+            db.close()
+
+        conc_push_count = [0]
+        def count_push(sub, pl):
+            if pl.get("alert_id") == aid2:
+                conc_push_count[0] += 1
+            return True, 201, None
+        monkeypatch.setattr(_push, "_send_one", count_push)
+
+        def worker_escalate():
+            s = SessionLocal()
+            try:
+                return _push.escalate_overdue_alerts(s, now_dt=t0)
+            finally:
+                s.close()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(worker_escalate)
+            f2 = pool.submit(worker_escalate)
+            r1, r2 = f1.result(), f2.result()
+
+        assert (r1["escalated"] + r2["escalated"]) == 1
+        assert conc_push_count[0] == 1
+
+        # 5. Protected /api/internal/escalate endpoint
+        monkeypatch.delenv("CRON_SECRET", raising=False)
+        assert c.post("/api/internal/escalate").status_code == 503
+
+        monkeypatch.setenv("CRON_SECRET", "super-secret-cron-token-123")
+        assert c.post("/api/internal/escalate").status_code == 401
+        assert c.post("/api/internal/escalate", headers={"X-Cron-Secret": "wrong"}).status_code == 401
+        r_cron = c.post("/api/internal/escalate", headers={"X-Cron-Secret": "super-secret-cron-token-123"})
+        assert r_cron.status_code == 200
+        assert "escalated" in r_cron.json() and "outbox_sent" in r_cron.json()
+    finally:
+        db = SessionLocal()
+        try:
+            db.query(_m.NotificationDelivery).filter(_m.NotificationDelivery.alert_id.in_(
+                db.query(_m.Alert.id).filter_by(student_id=sid)
+            )).delete(synchronize_session=False)
+            db.query(_m.Alert).filter_by(student_id=sid).delete(synchronize_session=False)
+            db.query(_m.Student).filter_by(student_id=sid).delete(synchronize_session=False)
+            u = db.query(_m.User).filter_by(username=hod_cse).first()
+            if u:
+                db.query(_m.PushSubscription).filter_by(user_id=u.id).delete(synchronize_session=False)
+                db.delete(u)
+            db.commit()
+        finally:
+            db.close()
+
+
+def test_teacher_and_hod_escalation_email_keys_independent(monkeypatch):
+    """Teacher email and HOD escalation email use distinct keys, stay idempotent, and retry independently."""
+    import datetime as dt
+    import uuid
+    from app.database import SessionLocal
+    from app import models as _m, push as _push
+
+    tag = uuid.uuid4().hex[:6].upper()
+    sid = f"EML_{tag}"
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.local")
+    monkeypatch.setenv("ALERT_TO", "alerts@example.local")
+    monkeypatch.setenv("ALERT_ESCALATION_MINUTES", "30")
+    monkeypatch.setenv("NOTIFICATION_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("NOTIFICATION_RETRY_BASE_SECONDS", "60")
+
+    t0 = dt.datetime.now(dt.timezone.utc)
+    db = SessionLocal()
+    try:
+        st = _m.Student(student_id=sid, name="Email Split Student", branch="CSE", semester=5)
+        db.add(st)
+        db.flush()
+        al = _m.Alert(
+            student_id=sid,
+            week=4,
+            message=f"Email Split Student ({sid}) moved to HIGH risk in week 4.",
+            is_read=False,
+            created_at=t0 - dt.timedelta(minutes=45),
+        )
+        db.add(al)
+        db.flush()
+        aid = al.id
+
+        # 1. Enqueue & process teacher HIGH-risk email (succeeds)
+        added_tc = _push.enqueue_teacher_deliveries(db, aid, st, risk_score=0.72, include_email=True)
+        assert added_tc == 1
+        db.commit()
+
+        sent_msgs = []
+        def ok_email(msg):
+            sent_msgs.append(msg)
+            return True
+
+        res_tc = _push.process_delivery_outbox(db, now_dt=t0, send_email_fn=ok_email)
+        assert res_tc["sent"] == 1
+        assert len(sent_msgs) == 1
+        assert "moved to HIGH risk" in sent_msgs[0]
+
+        # 2. Escalate overdue alert -> creates separate HOD escalation email row & retries independently if it fails
+        fail_hod = [True]
+        def flaky_hod_email(msg):
+            sent_msgs.append(msg)
+            if fail_hod[0]:
+                raise RuntimeError("HOD SMTP temporary failure")
+            return True
+
+        res_esc = _push.escalate_overdue_alerts(db, now_dt=t0, send_email_fn=flaky_hod_email)
+        assert res_esc["escalated"] >= 1
+
+        rows = db.query(_m.NotificationDelivery).filter_by(alert_id=aid, channel="email").order_by(_m.NotificationDelivery.id).all()
+        assert len(rows) == 2
+        keys = {r.delivery_key for r in rows}
+        assert keys == {f"{aid}:email:0:0", f"{aid}:email:escalation:0:0"}
+
+        by_key = {r.delivery_key: r for r in rows}
+        assert by_key[f"{aid}:email:0:0"].delivery_status == "sent"
+        assert by_key[f"{aid}:email:0:0"].attempts == 1
+        assert by_key[f"{aid}:email:escalation:0:0"].delivery_status == "failed"
+        assert by_key[f"{aid}:email:escalation:0:0"].attempts == 1
+
+        # 3. Repeated escalation run must NOT create duplicate HOD email rows
+        assert _push.enqueue_hod_escalation_deliveries(db, aid, st, include_email=True) == 0
+        assert _push.escalate_overdue_alerts(db, now_dt=t0, send_email_fn=flaky_hod_email)["escalated"] == 0
+        assert db.query(_m.NotificationDelivery).filter_by(alert_id=aid, channel="email").count() == 2
+
+        # 4. Retry after backoff succeeds for HOD email only (teacher email NOT resent)
+        fail_hod[0] = False
+        before_len = len(sent_msgs)
+        res_retry = _push.process_delivery_outbox(db, now_dt=t0 + dt.timedelta(seconds=65), send_email_fn=flaky_hod_email)
+        assert res_retry["sent"] == 1
+        assert len(sent_msgs) == before_len + 1
+        assert "[ESCALATED TO CSE HOD]" in sent_msgs[-1]
+
+        db.refresh(by_key[f"{aid}:email:escalation:0:0"])
+        assert by_key[f"{aid}:email:escalation:0:0"].delivery_status == "sent"
+    finally:
+        db.query(_m.NotificationDelivery).filter(_m.NotificationDelivery.alert_id.in_(
+            db.query(_m.Alert.id).filter_by(student_id=sid)
+        )).delete(synchronize_session=False)
+        db.query(_m.Alert).filter_by(student_id=sid).delete(synchronize_session=False)
+        db.query(_m.Student).filter_by(student_id=sid).delete(synchronize_session=False)
+        db.commit()
+        db.close()

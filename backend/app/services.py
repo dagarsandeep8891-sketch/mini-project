@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from . import models, predictor
+from . import models, predictor, push
 from ml.features import FEATURES, add_trends
 
 REQUIRED = ["student_id", "name", "branch", "semester", "week", "attendance_pct", "internal_marks",
@@ -133,7 +133,7 @@ def run_predictions(db: Session, notify=True, only=None):
 
     pred_q = db.query(models.Prediction)
     alert_q = db.query(models.Alert.student_id, models.Alert.week)
-    st_q = db.query(models.Student.student_id, models.Student.name)
+    st_q = db.query(models.Student)
     if only is not None:
         sids = list(set(only))
         pred_q = pred_q.filter(models.Prediction.student_id.in_(sids))
@@ -142,7 +142,7 @@ def run_predictions(db: Session, notify=True, only=None):
 
     existing = {(p.student_id, p.week): p for p in pred_q.all()}
     have = {(sid, wk) for sid, wk in alert_q.all()}
-    students = {sid: name for sid, name in st_q.all()}
+    students = {s.student_id: s for s in st_q.all()}
 
     # Compute SHAP only for rows that are new, changed, or flagged without cached drivers
     small_batch = len(df) <= 10
@@ -190,16 +190,33 @@ def run_predictions(db: Session, notify=True, only=None):
     # early alerts: student turns High after not being High the previous week
     for (sid, wk), lvl in sorted(levels.items(), key=lambda kv: kv[0][1]):
         if lvl == "High" and levels.get((sid, wk - 1)) != "High" and (sid, wk) not in have:
+            have.add((sid, wk))
             top = ""
             drv = drivers_by_key.get((sid, wk), [])
             if drv:
                 top = f" Main driver: {drv[0]['label']}."
-            st_name = students.get(sid, sid)
+            st_obj = students.get(sid)
+            st_name = st_obj.name if st_obj else sid
             msg = f"{st_name} ({sid}) moved to HIGH risk in week {wk}.{top}"
-            db.add(models.Alert(student_id=sid, week=wk, message=msg))
+            alert_row = models.Alert(student_id=sid, week=wk, message=msg)
+            db.add(alert_row)
             new_alerts += 1
             if notify:
-                send_email(msg)
+                if st_obj is not None:
+                    try:
+                        db.flush()
+                        push.dispatch_high_risk_push(
+                            db,
+                            st_obj,
+                            wk,
+                            float(existing[(sid, wk)].risk_score),
+                            alert_id=alert_row.id,
+                            send_email_fn=send_email,
+                        )
+                    except Exception:
+                        pass
+                if not (os.getenv("SMTP_HOST") and os.getenv("ALERT_TO")):
+                    send_email(msg)
     db.commit()
 
     c = {"High": 0, "Moderate": 0, "Low": 0}

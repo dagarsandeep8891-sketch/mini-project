@@ -28,6 +28,16 @@ export default function Alerts() {
     }
   };
 
+  const acknowledgeOne = async (id) => {
+    try {
+      await api.acknowledgeAlert(id);
+      toast("Alert acknowledged");
+      reload();
+    } catch (e) {
+      toast(e.message, "err");
+    }
+  };
+
   const markAll = async () => {
     try {
       await api.readAlerts();
@@ -112,6 +122,24 @@ export default function Alerts() {
                       <span className={`badge ${a.is_read ? "badge-low" : "badge-high"}`}>
                         <i />{a.is_read ? "Read" : "Unread"}
                       </span>
+                      {a.acknowledged_at ? (
+                        <small style={{ display: "block", marginTop: 3 }}>
+                          Ack: {a.acknowledged_by_name || "Staff"}
+                        </small>
+                      ) : a.escalation_status === "escalated" ? (
+                        <small style={{ display: "block", marginTop: 3, color: "var(--high)" }}>
+                          Escalated to HOD
+                        </small>
+                      ) : (
+                        <small style={{ display: "block", marginTop: 3 }} className="muted">
+                          Pending ack
+                        </small>
+                      )}
+                      {a.delivery_summary && a.delivery_summary.total > 0 && (
+                        <small style={{ display: "block", marginTop: 2 }} className="muted">
+                          Delivery: {a.delivery_summary.status} ({a.delivery_summary.sent}/{a.delivery_summary.total})
+                        </small>
+                      )}
                     </td>
                     <td><code>{a.student_id}</code></td>
                     <td>W{a.week}</td>
@@ -122,6 +150,11 @@ export default function Alerts() {
                         {!a.is_read && (
                           <button className="btn sm" onClick={() => markOne(a.id)}>
                             <Check size={13} /> Read
+                          </button>
+                        )}
+                        {!a.acknowledged_at && (
+                          <button className="btn sm" onClick={() => acknowledgeOne(a.id)}>
+                            <Check size={13} /> Acknowledge
                           </button>
                         )}
                         <button className="btn sm" onClick={() => nav(`/students/${a.student_id}`)}>
